@@ -1,2 +1,2 @@
-# Auto detect text files and perform LF normalization
-* text=auto
+# Game data must be served byte-for-byte (sizes are checked against manifest.json): never convert line endings.
+* -text
