@@ -1,0 +1,556 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>HorseyGame</title>
+  <style>
+    html, body {
+      margin: 0;
+      height: 100%;
+      background: #000;
+      overflow: hidden;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    body {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    canvas {
+      display: block;
+      width: min(100vw, calc(100vh * 16 / 9));
+      height: min(100vh, calc(100vw * 9 / 16));
+      outline: none;
+      image-rendering: auto;
+      cursor: none;
+    }
+    #loader {
+      position: fixed;
+      inset: 0;
+      z-index: 2147483645;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      background: radial-gradient(circle at center, #141724 0%, #05060a 100%);
+      color: #f3f4f6;
+      transition: opacity 0.35s ease, visibility 0.35s ease;
+    }
+    #loader.hidden {
+      opacity: 0;
+      visibility: hidden;
+      pointer-events: none;
+    }
+    .loader-card {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      width: min(360px, 86vw);
+      padding: 28px 26px;
+      border-radius: 14px;
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.6);
+      text-align: center;
+    }
+    .spinner {
+      width: 40px;
+      height: 40px;
+      border-radius: 50%;
+      border: 3px solid rgba(255, 255, 255, 0.12);
+      border-top-color: #60a5fa;
+      animation: spin 0.85s linear infinite;
+      margin-bottom: 16px;
+    }
+    @keyframes spin {
+      to { transform: rotate(360deg); }
+    }
+    .loader-title {
+      font-size: 18px;
+      font-weight: 700;
+      letter-spacing: 0.02em;
+      margin-bottom: 6px;
+    }
+    #st {
+      font-size: 13px;
+      color: rgba(255, 255, 255, 0.72);
+      margin-bottom: 16px;
+      min-height: 18px;
+    }
+    .bar-wrap {
+      width: 100%;
+      height: 8px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.08);
+      overflow: hidden;
+      margin-bottom: 8px;
+    }
+    #bar {
+      width: 0%;
+      height: 100%;
+      border-radius: 999px;
+      background: linear-gradient(90deg, #3b82f6, #60a5fa, #93c5fd);
+      transition: width 0.2s ease;
+    }
+    #sub {
+      font-size: 11px;
+      color: rgba(255, 255, 255, 0.45);
+    }
+    #fps {
+      position: fixed;
+      top: 8px;
+      left: 10px;
+      color: #fff;
+      opacity: 0.75;
+      font: 12px/1.4 system-ui, sans-serif;
+      pointer-events: none;
+      z-index: 2147483646;
+      display: none;
+    }
+    #ab-btn {
+      position: fixed;
+      bottom: 10px;
+      right: 10px;
+      z-index: 2147483647;
+      background: rgba(18, 18, 22, 0.88);
+      color: #fff;
+      border: 1px solid rgba(255, 255, 255, 0.3);
+      border-radius: 6px;
+      padding: 6px 10px;
+      font: 700 11px system-ui, -apple-system, sans-serif;
+      cursor: pointer;
+      opacity: 0.65;
+    }
+    #ab-btn:hover {
+      opacity: 1;
+      background: #fff;
+      color: #111;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="canvas" width="1280" height="720" tabindex="0"></canvas>
+
+  <div id="loader">
+    <div class="loader-card">
+      <div class="spinner"></div>
+      <div class="loader-title">HorseyGame</div>
+      <div id="st">Initializing…</div>
+      <div class="bar-wrap"><div id="bar"></div></div>
+      <div id="sub">Preparing game archives</div>
+    </div>
+  </div>
+
+  <div id="fps"></div>
+  <button id="ab-btn" type="button">about:blank</button>
+
+  <script>
+    (() => {
+      const OWNER = "AlexBoops";
+      const REPO = "HorseyGameWeb";
+      const BRANCH = "main";
+
+      const MIRRORS = [
+        `https://rawcdn.githack.com/${OWNER}/${REPO}/${BRANCH}/`,
+        `https://raw.githubusercontent.com/${OWNER}/${REPO}/${BRANCH}/`,
+        `https://cdn.jsdelivr.net/gh/${OWNER}/${REPO}@${BRANCH}/`
+      ];
+      let ACTIVE_BASE = MIRRORS[0];
+
+      const ARCHIVES = ["data.tar.gz", "sound1.tar.gz", "sound2.tar.gz"];
+      const BLOB_MAP = Object.create(null);
+      const MEM_FILES = new Map(); // key: lowercase normalized path (e.g. "data/sound.xml", "sound/foo.wav")
+
+      const $ = id => document.getElementById(id);
+      const canvas = $('canvas');
+      const loaderEl = $('loader');
+      const statusEl = $('st');
+      const barEl = $('bar');
+      const subEl = $('sub');
+      const fpsEl = $('fps');
+
+      const status = (s, pct, sub) => {
+        if (s !== undefined) statusEl.textContent = s;
+        if (typeof pct === "number") barEl.style.width = Math.max(0, Math.min(100, pct)) + "%";
+        if (sub !== undefined) subEl.textContent = sub;
+      };
+
+      if (!('Suspending' in WebAssembly)) {
+        status('Use Chrome or Edge 137+.', 0, 'WebAssembly JSPI (Suspending) is required.');
+        return;
+      }
+
+      function normalizeRel(u) {
+        let s = String(u || "").split("?")[0].split("#")[0];
+        for (const m of MIRRORS) {
+          if (s.startsWith(m)) return s.slice(m.length);
+        }
+        s = s.replace(/^https?:\/\/(?:cdn|fastly)\.jsdelivr\.net\/gh\/AlexBoops\/HorseyGameWeb@main\//i, "");
+        s = s.replace(/^https?:\/\/rawcdn\.githack\.com\/AlexBoops\/HorseyGameWeb\/main\//i, "");
+        s = s.replace(/^https?:\/\/raw\.githubusercontent\.com\/AlexBoops\/HorseyGameWeb\/main\//i, "");
+        return s.replace(/^(?:\.\.\/|\.\/|\/)+/, "").replace(/\\/g, "/");
+      }
+
+      function isRelAsset(u) {
+        const s = String(u || "");
+        return s && !/^(?:https?:|blob:|data:)/i.test(s);
+      }
+
+      function isHorseyAsset(u) {
+        const s = String(u || "");
+        return isRelAsset(s) || /AlexBoops\/HorseyGameWeb/i.test(s);
+      }
+
+      // Parse a POSIX tar stream into MEM_FILES so game/data/* and game/sound/* serve from RAM
+      const dec = new TextDecoder("utf-8");
+      function parseTarIntoMem(buf) {
+        const u8 = new Uint8Array(buf);
+        let off = 0;
+        let count = 0;
+        while (off + 512 <= u8.length) {
+          let empty = true;
+          for (let i = 0; i < 512; i++) { if (u8[off + i] !== 0) { empty = false; break; } }
+          if (empty) break;
+
+          const nameRaw = dec.decode(u8.subarray(off, off + 100)).replace(/\0.*$/, "");
+          const prefixRaw = dec.decode(u8.subarray(off + 345, off + 500)).replace(/\0.*$/, "");
+          const sizeStr = dec.decode(u8.subarray(off + 124, off + 136)).replace(/\0.*$/, "").trim();
+          const typeFlag = u8[off + 156];
+          const size = parseInt(sizeStr, 8) || 0;
+          off += 512;
+
+          if ((typeFlag === 0 || typeFlag === 48) && size >= 0 && off + size <= u8.length) {
+            let full = (prefixRaw ? prefixRaw + "/" : "") + nameRaw;
+            full = full.replace(/\\/g, "/").replace(/^(?:\.\/|\/)+/, "").toLowerCase();
+            const slice = u8.slice(off, off + size);
+            MEM_FILES.set(full, slice);
+            if (full.startsWith("game/")) {
+              MEM_FILES.set(full.slice(5), slice);
+            } else {
+              MEM_FILES.set("game/" + full, slice);
+            }
+            count++;
+          }
+          off += Math.ceil(size / 512) * 512;
+        }
+        return count;
+      }
+
+      function lookupMemFile(cleanPath) {
+        const lower = cleanPath.toLowerCase();
+        if (MEM_FILES.has(lower)) return MEM_FILES.get(lower);
+        const withoutGame = lower.startsWith("game/") ? lower.slice(5) : lower;
+        if (MEM_FILES.has(withoutGame)) return MEM_FILES.get(withoutGame);
+        // Handle chunked ".0", ".1", ... block suffix requests
+        const m = lower.match(/^(.+)\.(\d+)$/);
+        if (m) {
+          const base = m[1];
+          const baseNoGame = base.startsWith("game/") ? base.slice(5) : base;
+          const bytes = MEM_FILES.get(base) || MEM_FILES.get(baseNoGame);
+          if (bytes) {
+            const idx = parseInt(m[2], 10);
+            const BLOCK = 1024 * 1024; // 1 MB default block size
+            if (idx === 0 && bytes.length <= BLOCK) return bytes;
+            const start = idx * BLOCK;
+            if (start < bytes.length) return bytes.subarray(start, Math.min(start + BLOCK, bytes.length));
+          }
+        }
+        return null;
+      }
+
+      const nativeFetch = window.fetch.bind(window);
+      const missingCache = new Set();
+
+      async function fetchMirror(relPath, init) {
+        const clean = normalizeRel(relPath);
+        // 1) Serve unpacked archive files directly from RAM
+        const memBytes = lookupMemFile(clean);
+        if (memBytes) {
+          return new Response(memBytes, { status: 200, headers: { "Content-Type": "application/octet-stream" } });
+        }
+        // 2) Serve pre-cached .tar.gz blobs
+        if (BLOB_MAP[clean]) {
+          return nativeFetch(BLOB_MAP[clean], init);
+        }
+        if (missingCache.has(clean)) {
+          return new Response("", { status: 404, statusText: "Not Found" });
+        }
+        let lastErr;
+        let saw404 = 0;
+        for (const base of MIRRORS) {
+          try {
+            const r = await nativeFetch(base + clean, init);
+            if (r.ok) {
+              ACTIVE_BASE = base;
+              return r;
+            }
+            if (r.status === 404) saw404++;
+            lastErr = new Error(`${clean}: HTTP ${r.status} (${base})`);
+          } catch (e) {
+            lastErr = e;
+          }
+        }
+        if (saw404 === MIRRORS.length) {
+          missingCache.add(clean);
+          return new Response("", { status: 404, statusText: "Not Found" });
+        }
+        throw lastErr || new Error(`All mirrors failed for ${clean}`);
+      }
+
+      window.fetch = function (input, init) {
+        const raw = typeof input === "string" ? input : (input && input.url ? input.url : "");
+        if (isHorseyAsset(raw)) return fetchMirror(raw, init);
+        return nativeFetch(input, init);
+      };
+
+      const nativeXhrOpen = XMLHttpRequest.prototype.open;
+      XMLHttpRequest.prototype.open = function (method, url, ...rest) {
+        if (typeof url === "string" && isHorseyAsset(url)) {
+          const clean = normalizeRel(url);
+          url = BLOB_MAP[clean] || (ACTIVE_BASE + clean);
+        }
+        return nativeXhrOpen.call(this, method, url, ...rest);
+      };
+
+      async function precacheAndUnpackArchives() {
+        let done = 0;
+        const total = ARCHIVES.length;
+        status(`Downloading archives (0/${total})…`, 10, "Loading & unpacking into RAM");
+        await Promise.all(ARCHIVES.map(async (name) => {
+          const r = await fetchMirror(name);
+          if (!r.ok) throw new Error(`Failed to download ${name} (HTTP ${r.status})`);
+          const rawBuf = await r.arrayBuffer();
+          BLOB_MAP[name] = URL.createObjectURL(new Blob([rawBuf], { type: "application/gzip" }));
+
+          if (typeof DecompressionStream === "function") {
+            const ds = new DecompressionStream("gzip");
+            const tarBuf = await new Response(new Blob([rawBuf]).stream().pipeThrough(ds)).arrayBuffer();
+            const n = parseTarIntoMem(tarBuf);
+            console.log(`[archive] unpacked ${name}: ${n} files`);
+          }
+          done++;
+          const pct = 10 + Math.round((done / total) * 65);
+          status(`Unpacking archives (${done}/${total})…`, pct, `Ready: ${name}`);
+        }));
+      }
+
+      async function loadScriptBlob(relPath) {
+        const r = await fetchMirror(relPath);
+        if (!r.ok) throw new Error(`Failed to download ${relPath} (HTTP ${r.status})`);
+        const code = await r.text();
+        const blobUrl = URL.createObjectURL(new Blob([code], { type: "application/javascript" }));
+        await new Promise((resolve, reject) => {
+          const s = document.createElement("script");
+          s.src = blobUrl;
+          s.onload = () => { URL.revokeObjectURL(blobUrl); resolve(); };
+          s.onerror = () => { URL.revokeObjectURL(blobUrl); reject(new Error(`Failed to run ${relPath}`)); };
+          document.head.appendChild(s);
+        });
+      }
+
+      async function createGfxWorkerBlob() {
+        const r = await fetchMirror("gfx_worker.js");
+        const code = await r.text();
+        const shim = `
+          var __BASE__ = ${JSON.stringify(ACTIVE_BASE)};
+          var __origImportScripts = self.importScripts;
+          if (__origImportScripts) {
+            self.importScripts = function () {
+              var args = Array.prototype.slice.call(arguments).map(function (u) {
+                var s = String(u || "");
+                if (!/^(?:https?:|blob:|data:)/i.test(s)) return __BASE__ + s.replace(/^(?:\\.\\.\\/|\\.\\/|\\/)+/, "");
+                return s;
+              });
+              return __origImportScripts.apply(self, args);
+            };
+          }
+          var __origFetch = self.fetch ? self.fetch.bind(self) : null;
+          if (__origFetch) {
+            self.fetch = function (input, init) {
+              var raw = typeof input === "string" ? input : (input && input.url ? input.url : "");
+              if (raw && (!/^(?:https?:|blob:|data:)/i.test(raw) || /AlexBoops\\/HorseyGameWeb/i.test(raw))) {
+                var clean = raw.split("?")[0]
+                  .replace(/^https?:\\/\\/(?:cdn|fastly)\\.jsdelivr\\.net\\/gh\\/AlexBoops\\/HorseyGameWeb@main\\//i, "")
+                  .replace(/^https?:\\/\\/(?:rawcdn\\.githack|raw\\.githubusercontent)\\.com\\/AlexBoops\\/HorseyGameWeb\\/main\\//i, "")
+                  .replace(/^(?:\\.\\.\\/|\\.\\/|\\/)+/, "");
+                return __origFetch(__BASE__ + clean, init);
+              }
+              return __origFetch(input, init);
+            };
+          }
+        `;
+        return URL.createObjectURL(new Blob([shim + "\n" + code], { type: "application/javascript" }));
+      }
+
+      const K = {};
+      'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('').forEach((ch, i) => {
+        K['Key' + ch] = [65 + i, [0x1E,0x30,0x2E,0x20,0x12,0x21,0x22,0x23,0x17,0x24,0x25,0x26,0x32,0x31,0x18,0x19,0x10,0x13,0x1F,0x14,0x16,0x2F,0x11,0x2D,0x15,0x2C][i], 0];
+      });
+      for (let d = 0; d <= 9; d++) K['Digit' + d] = [48 + d, d === 0 ? 0x0B : d + 1, 0];
+      Object.assign(K, {
+        Escape:[0x1B,0x01,0], Minus:[0xBD,0x0C,0], Equal:[0xBB,0x0D,0], Backspace:[0x08,0x0E,0],
+        Tab:[0x09,0x0F,0], BracketLeft:[0xDB,0x1A,0], BracketRight:[0xDD,0x1B,0], Enter:[0x0D,0x1C,0],
+        ControlLeft:[0x11,0x1D,0], Semicolon:[0xBA,0x27,0], Quote:[0xDE,0x28,0], Backquote:[0xC0,0x29,0],
+        ShiftLeft:[0x10,0x2A,0], Backslash:[0xDC,0x2B,0], Comma:[0xBC,0x33,0], Period:[0xBE,0x34,0],
+        Slash:[0xBF,0x35,0], ShiftRight:[0x10,0x36,0], NumpadMultiply:[0x6A,0x37,0], AltLeft:[0x12,0x38,0],
+        Space:[0x20,0x39,0], CapsLock:[0x14,0x3A,0], F1:[0x70,0x3B,0], F2:[0x71,0x3C,0],
+        F3:[0x72,0x3D,0], F4:[0x73,0x3E,0], F5:[0x74,0x3F,0], F6:[0x75,0x40,0],
+        F7:[0x76,0x41,0], F10:[0x79,0x44,0], F12:[0x7B,0x58,0], Numpad7:[0x67,0x47,0],
+        Numpad8:[0x68,0x48,0], Numpad9:[0x69,0x49,0], NumpadSubtract:[0x6D,0x4A,0], Numpad4:[0x64,0x4B,0],
+        Numpad5:[0x65,0x4C,0], Numpad6:[0x66,0x4D,0], NumpadAdd:[0x6B,0x4E,0], Numpad1:[0x61,0x4F,0],
+        Numpad2:[0x62,0x50,0], Numpad3:[0x63,0x51,0], Numpad0:[0x60,0x52,0], NumpadDecimal:[0x6E,0x53,0],
+        NumpadEnter:[0x0D,0x1C,1], ControlRight:[0x11,0x1D,1], AltRight:[0x12,0x38,1],
+        ArrowUp:[0x26,0x48,1], ArrowLeft:[0x25,0x4B,1], ArrowRight:[0x27,0x4D,1], ArrowDown:[0x28,0x50,1],
+        Insert:[0x2D,0x52,1], Delete:[0x2E,0x53,1], Home:[0x24,0x47,1], End:[0x23,0x4F,1],
+        PageUp:[0x21,0x49,1], PageDown:[0x22,0x51,1]
+      });
+
+      let M = null, started = false;
+      const q = new URLSearchParams(location.search);
+      const args = q.has('args') ? q.get('args') : '';
+      const ev = (name, ...a) => { if (M && M['_' + name]) M['_' + name](...a); };
+      const pos = e => {
+        const r = canvas.getBoundingClientRect();
+        const cw = (M && M.canvasW) || canvas.width;
+        const ch = (M && M.canvasH) || canvas.height;
+        return [Math.round((e.clientX - r.left) * cw / r.width), Math.round((e.clientY - r.top) * ch / r.height)];
+      };
+
+      addEventListener('keydown', e => {
+        if (e.code === 'Enter' && e.altKey) {
+          e.preventDefault();
+          if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+          else document.documentElement.requestFullscreen().catch(() => {});
+          return;
+        }
+        if (!started) return;
+        const k = K[e.code];
+        if (!k) return;
+        ev('rxc_ev_key', 1, k[0], k[1], (e.repeat ? 1 : 0) | (k[2] ? 2 : 0));
+        if (e.key.length === 1 && !e.ctrlKey && !e.altKey) ev('rxc_ev_char', e.key.charCodeAt(0));
+        else if (e.code === 'Enter' || e.code === 'Backspace' || e.code === 'Tab' || e.code === 'Escape') ev('rxc_ev_char', k[0]);
+        e.preventDefault();
+      });
+      addEventListener('keyup', e => {
+        if (!started) return;
+        const k = K[e.code];
+        if (!k) return;
+        ev('rxc_ev_key', 0, k[0], k[1], k[2] ? 2 : 0);
+        e.preventDefault();
+      });
+      canvas.addEventListener('mousemove', e => { const [x, y] = pos(e); ev('rxc_ev_mouse', 0, x, y, 0, 0); });
+      canvas.addEventListener('mousedown', e => { canvas.focus(); const [x, y] = pos(e); ev('rxc_ev_mouse', 1, x, y, e.button, 0); e.preventDefault(); });
+      addEventListener('mouseup', e => { if (!started) return; const [x, y] = pos(e); ev('rxc_ev_mouse', 2, x, y, e.button, 0); });
+      canvas.addEventListener('wheel', e => { ev('rxc_ev_mouse', 3, -1, -1, 0, -Math.sign(e.deltaY) * 120); e.preventDefault(); }, { passive: false });
+      canvas.addEventListener('contextmenu', e => e.preventDefault());
+      addEventListener('focus', () => ev('rxc_ev_focus', 1));
+      addEventListener('blur', () => ev('rxc_ev_focus', 0));
+      canvas.addEventListener('webglcontextlost', () => {
+        loaderEl.classList.remove('hidden');
+        status('Graphics context lost.', 0, 'Reload the page to continue.');
+      });
+
+      const WORKLET = `class H extends AudioWorkletProcessor{constructor(){super();this.q=[];this.off=0;this.queued=0;this.play=false;this.gain=1;this.l=0;this.r=0;this.tail=new Float32Array(4096);this.tw=0;this.tn=0;this.loop=0;this.gaps=0;this.gapMax=0;this.port.onmessage=e=>{if(e.data&&e.data.get){this.port.postMessage({queued:this.queued,gaps:this.gaps,gapMax:this.gapMax,loop:this.loop});return}this.q.push(e.data);this.queued+=e.data.length/2;if(this.queued>sampleRate*0.5){while(this.queued>sampleRate*0.2&&this.q.length>1){const b=this.q.shift(),f=b.length/2-this.off;this.queued-=f;this.off=0}this.gain=0}}}process(i,o){const L=o[0][0],R=o[0][1]||o[0][0],n=L.length;let k=0;if(!this.play&&this.queued>=sampleRate*0.1){this.play=true;this.gain=0}if(this.play){while(k<n&&this.q.length){const b=this.q[0],f=b.length/2,t=Math.min(n-k,f-this.off);for(let j=0;j<t;j++){const g=this.gain;L[k+j]=b[(this.off+j)*2]*g;R[k+j]=b[(this.off+j)*2+1]*g;this.tail[this.tw*2]=L[k+j];this.tail[this.tw*2+1]=R[k+j];this.tw=(this.tw+1)%2048;if(this.tn<2048)this.tn++;if(g<1)this.gain=Math.min(1,g+1/128)}k+=t;this.off+=t;this.queued-=t;if(this.off>=f){this.q.shift();this.off=0}}if(k){this.l=L[k-1];this.r=R[k-1]}else if(this.tn>512&&this.loop<sampleRate*0.5){this.gaps++;let rp=(this.tw-Math.min(n-k,this.tn)+4096)%2048,g=0;while(k<n){L[k]=this.tail[rp*2];R[k]=this.tail[rp*2+1];rp=(rp+1)%2048;k++;g++}this.loop+=g;if(g>this.gapMax)this.gapMax=g;this.l=L[k-1];this.r=R[k-1]}else this.play=false}for(;k<n;k++){this.l*=0.9;this.r*=0.9;L[k]=this.l;R[k]=this.r}return true}}registerProcessor('hg-out',H);`;
+
+      async function startAudio(M) {
+        try {
+          const ctx = new AudioContext({ sampleRate: 44100, latencyHint: 'interactive' });
+          const dataUrl = 'data:application/javascript;base64,' + btoa(WORKLET);
+          await ctx.audioWorklet.addModule(dataUrl);
+          const node = new AudioWorkletNode(ctx, 'hg-out', { numberOfInputs: 0, outputChannelCount: [2] });
+          node.connect(ctx.destination);
+          M.audioContext = ctx;
+          M.audioNode = node;
+          M.soundOn = true;
+          const wake = () => { if (ctx.state !== 'running') ctx.resume().catch(() => {}); };
+          addEventListener('pointerdown', wake);
+          addEventListener('keydown', wake);
+        } catch (e) {
+          console.warn(e);
+        }
+      }
+
+      $('ab-btn').addEventListener('click', () => {
+        const win = window.open('about:blank', '_blank');
+        if (!win || win.closed) return;
+        win.document.open();
+        win.document.write('<!doctype html>\n' + document.documentElement.outerHTML);
+        win.document.close();
+      });
+
+      (async () => {
+        started = true;
+        status('Loading runtime…', 5, 'Fetching horseygame.js & archives');
+        const mainJs = 'horseygame' + (q.has('mt') ? '_mt' : '') + '.js';
+        await Promise.all([
+          loadScriptBlob(mainJs),
+          precacheAndUnpackArchives()
+        ]);
+
+        status('Starting graphics & audio…', 85, 'Initializing WebGL worker');
+
+        M = {
+          canvas,
+          arguments: [args],
+          gameBase: q.get('base') || ACTIVE_BASE,
+          locateFile: (path) => {
+            const clean = normalizeRel(path);
+            return BLOB_MAP[clean] || (ACTIVE_BASE + clean);
+          },
+          preRun: [m => {
+            m.ENV.REXCOMP_MT = q.get('mt') || '0';
+            m.ENV.SDL_RENDER_DRIVER = q.get('sdlrender') || 'direct3d11';
+            for (const [k, v] of q) {
+              if (k.startsWith('REXCOMP_') || k.startsWith('SDL_')) m.ENV[k] = v;
+            }
+          }],
+          print: s => console.log(s),
+          printErr: s => console.error(s),
+          onStatus: s => status(s),
+          sleepHop: true,
+          persistSave: true,
+          onFirstFrame: () => {
+            status('Ready', 100, '');
+            loaderEl.classList.add('hidden');
+            canvas.focus();
+            if (!q.has('fps')) return;
+            fpsEl.style.display = 'block';
+            setInterval(() => {
+              const s = globalThis.__rxcStats;
+              if (s) fpsEl.textContent = s.fps.toFixed(0) + ' fps';
+            }, 500);
+          }
+        };
+        window.horseygame = M;
+
+        if (q.get('gfxworker') !== '0' && !!canvas.transferControlToOffscreen) {
+          try {
+            const off = canvas.transferControlToOffscreen();
+            const workerUrl = await createGfxWorkerBlob();
+            const w = new Worker(workerUrl);
+            M.__gfxEarly = [];
+            w.onmessage = e => { M.__gfxmsg ? M.__gfxmsg(e.data) : M.__gfxEarly.push(e.data); };
+            w.onerror = e => status('Graphics worker failed: ' + (e.message || e), 0, 'Check console for details');
+            w.postMessage({ init: true, canvas: off }, [off]);
+            M.gfxWorker = w;
+          } catch (e) {
+            console.warn(e);
+          }
+        }
+
+        await startAudio(M);
+        status('Booting game…', 95, 'Waiting for first frame');
+        Horseygame(M).catch(e => {
+          status('Failed to start: ' + e, 0, 'Check console for details');
+          console.error(e);
+        });
+        canvas.focus();
+      })().catch(e => {
+        status('Failed to load: ' + e, 0, 'Check console for details');
+        console.error(e);
+      });
+    })();
+  </script>
+</body>
+</html>
