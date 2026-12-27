@@ -5858,6 +5858,7 @@ var RXC = {
       RXC.chunked = true;
       RXC.BLOCK = m.chunk;
       RXC.vers = m.vers || null;
+      RXC.packs = m.packs || null;
       m = m.files;
     }
     RXC.manifest = m;
@@ -5871,6 +5872,8 @@ var RXC = {
     };
     await RXC.loadPrograms();
     // small; needed before the first shaders are created
+    await RXC.loadPacks();
+    // data.tar.gz / sound.tar.gz: whole folders held in memory (tools/pack.js)
     await RXC.loadPatches();
     // patched game assets (tools/patch_assets.py) shadow the originals
     RXC.dirs = new Map;
@@ -6010,6 +6013,66 @@ var RXC = {
       }
       console.log("[web] pre-link list: " + list.length + " programs");
     } catch (e) {}
+  },
+  async loadPacks() {
+    // manifest "packs": {archive: {files, size, v}}, each a gzipped ustar of game files; every entry goes into the
+    // overlay, so reads never touch the network again (patches.json still shadows them)
+    const packs = Object.entries(RXC.packs || {});
+    if (!packs.length || new URLSearchParams(location.search).has("nopacks")) return;
+    const total = packs.reduce((a, [, p]) => a + (p.size || 0), 0);
+    let got = 0, n = 0;
+    const show = () => RXC.status("Loading game files " + (got / 1048576).toFixed(1) + " / " + (total / 1048576).toFixed(1) + " MB");
+    show();
+    await Promise.all(packs.map(async ([name, info]) => {
+      let tar;
+      for (let attempt = 0; ; attempt++) {
+        let mine = 0;
+        try {
+          const r = await fetch(RXC.base + name + (info.v ? "?v=" + info.v : ""), {
+            cache: attempt ? "no-store" : "default"
+          });
+          if (!r.ok) throw new Error("HTTP " + r.status);
+          const counted = r.body.pipeThrough(new TransformStream({
+            transform(c, ctl) {
+              mine += c.length;
+              got += c.length;
+              show();
+              ctl.enqueue(c);
+            }
+          }));
+          tar = new Uint8Array(await new Response(counted.pipeThrough(new DecompressionStream("gzip"))).arrayBuffer());
+          break;
+        } catch (e) {
+          got -= mine;
+          if (attempt >= 5) {
+            RXC.status("Cannot load " + name + ": " + (e && e.message || e));
+            throw e;
+          }
+          console.warn("[web] " + name + " failed (" + (e && e.message || e) + "), retrying");
+          await new Promise(res => setTimeout(res, 500 * (attempt + 1)));
+        }
+      }
+      const str = (o, l) => {
+        let e = o;
+        while (e < o + l && tar[e]) e++;
+        return (new TextDecoder).decode(tar.subarray(o, e));
+      };
+      for (let o = 0; o + 512 <= tar.length; ) {
+        const fname = str(o, 100);
+        if (!fname) break;
+        const size = parseInt(str(o + 124, 12).trim() || "0", 8), type = String.fromCharCode(tar[o + 156] || 48), prefix = str(o + 345, 155);
+        const full = (prefix ? prefix + "/" : "") + fname;
+        if (type === "0" || type === "\0") {
+          RXC.overlay.set(RXC.norm("c:\\game\\" + full), {
+            data: tar.subarray(o + 512, o + 512 + size),
+            size
+          });
+          n++;
+        }
+        o += 512 + Math.ceil(size / 512) * 512;
+      }
+    }));
+    console.log("[web] " + n + " file(s) in memory from " + packs.map(p => p[0]).join(", "));
   },
   async loadPatches() {
     try {
